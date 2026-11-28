@@ -1,4 +1,4 @@
-"""Reference UI for layer-averaged optics and known-node complete PSD models.
+"""Reference UI for layer-averaged optics and joint complete (r,n) outputs.
 
 Requires the NEW Batch_Training_Manager.py, Model_Predictor.py and reference
 plot_calipso_inversion_Lidar_layer.py in the same directory. No startup model
@@ -212,7 +212,7 @@ class MainWindow(QMainWindow):
         self.results_label = QLabel("rg：—\nσg：—\n有效半径：—")
         self.results_label.setWordWrap(True)
         panel.addWidget(self.results_label)
-        self.grid_label = QLabel("粒径横坐标来自训练模板的预设节点，n(r)由模型预测。")
+        self.grid_label = QLabel("一对平均光学量一次输出整组配对的半径和分布值，再单独拟合粒径参数。")
         self.grid_label.setWordWrap(True)
         panel.addWidget(self.grid_label)
         self.save_btn = QPushButton("导出曲线、参数和来源")
@@ -256,7 +256,7 @@ class MainWindow(QMainWindow):
         self.result=None
         self.save_btn.setEnabled(False)
         self.results_label.setText("rg：—\nσg：—\n有效半径：—")
-        self.grid_label.setText("粒径横坐标来自训练模板的预设节点，n(r)由模型预测。")
+        self.grid_label.setText("一对平均光学量一次输出整组配对的半径和分布值，再单独拟合粒径参数。")
         self.reset_plot()
 
     def invalidate_data(self,*_):
@@ -403,7 +403,7 @@ class MainWindow(QMainWindow):
         self.result=result
         curve,diag=result['curve'],result['diagnostics']
         self.reset_plot()
-        self.ax.scatter(curve.radius_um,curve.predicted_dN_dr_cm3_um,s=22,label="Predicted n(r) at preset nodes")
+        self.ax.scatter(curve.radius_um,curve.predicted_dN_dr_cm3_um,s=22,label="Jointly predicted (r, n) nodes")
         if diag['fit_status']=='success':
             grid=np.geomspace(curve.radius_um.min(),curve.radius_um.max(),200)
             N,rg,sg=diag['N0_fitted_full_lognormal_cm3'],diag['rg_um'],diag['sigma_g']
@@ -413,20 +413,25 @@ class MainWindow(QMainWindow):
             self.status.setText("所选层反演完成。原始预测与拟合分别保存。")
         else:
             self.results_label.setText("已预测PSD；对数正态拟合失败，参数留空。")
-            self.status.setText(diag.get('reason','拟合失败'))
+            self.status.setText(diag.get('fit_reason','拟合失败'))
         layer=diag['layer']
         self.ax.set_title(f"PSD [{layer['bin_lower_km']:.1f}, {layer['bin_upper_km']:.1f}) km")
         self.ax.set_xlim(curve.radius_um.min()*.98,curve.radius_um.max()*1.02)
         self.ax.legend()
         self.figure.tight_layout()
         self.canvas.draw()
-        self.grid_label.setText(f"半径节点来自训练模板 {diag['selected_template']}；匹配距离 {diag['match_distance']:.4g}。\n邻近候选的结果已记录，模板匹配不代表唯一解。")
+        note = f"模型直接输出 {diag['node_count']} 对(r,n)；半径范围 {diag['radius_min_um']:.4g}–{diag['radius_max_um']:.4g} μm。"
+        if diag['paired_nodes_reordered']:
+            note += " 已按预测半径排序，配对的分布值同步移动。"
+        if diag['outside_training_optical_box']:
+            note += " 当前平均光学量超出该模型训练输入范围。"
+        self.grid_label.setText(note)
         self.save_btn.setEnabled(True)
 
     def reset_plot(self):
         self.ax.clear()
         self.ax.set_title("Particle Size Distribution")
-        self.ax.set_xlabel(r"Known particle radius r ($\mu$m)")
+        self.ax.set_xlabel(r"Predicted particle radius r ($\mu$m)")
         self.ax.set_ylabel(r"dN/dr (cm$^{-3}$ $\mu$m$^{-1}$)")
         self.ax.set_xscale('log')
         self.ax.grid(True,alpha=.3,which='both')

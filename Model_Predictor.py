@@ -1,9 +1,10 @@
-"""New-schema layer PSD adapter used by the reference UI.
+"""UI adapter: one averaged optical pair -> one complete paired (r,n) set.
 
-Optics are averaged BEFORE inference. Radius nodes are known coordinates from
-the training-only template library; neither radius nor fitted size is an input
-measurement. Legacy two-output models fail explicitly. No inference on import.
+Radius and density are joint outputs; no radius query or template lookup.
+RH routes to an independent model. New training is required; no work on import.
 """
+
+
 from pathlib import Path
 import json
 import hashlib
@@ -12,7 +13,7 @@ import numpy as np
 
 from Batch_Training_Manager import SCHEMA_VERSION, load_reference_model, predict_layer_psd
 from plot_calipso_inversion_Lidar_layer import (
-    read_observations, quality_screen, choose_rh, summarize_candidate_grids,
+    read_observations, quality_screen, choose_rh,
     BIN_WIDTH_KM, MIN_VALID_PAIRS, DEFAULT_RH_LEVELS, PROJECT_ROOT,
 )
 
@@ -92,6 +93,10 @@ def inspect_model_folder(path):
     metadata = json.loads((folder/"Model_Metadata.json").read_text(encoding="utf-8"))
     if metadata.get("schema_version") != SCHEMA_VERSION:
         raise ValueError("该目录不是新结构模型，旧双输出模型不能直接使用。")
+    nodes = metadata.get("node_count")
+    if (not isinstance(nodes, int) or isinstance(nodes, bool) or nodes < 4
+            or metadata.get("output_layout") != "log10_r_then_log10_n"):
+        raise ValueError("模型缺少有效的完整(r,n)输出结构。")
     rh = float(metadata["RH_percent"])
     ratio = str(metadata["mixing_ratio"])
     scenario = metadata.get("Scenario_ID")
@@ -99,7 +104,7 @@ def inspect_model_folder(path):
         raise ValueError("模型元数据缺少有效Scenario_ID。")
     if not np.isfinite(rh) or not 0 <= rh <= 100:
         raise ValueError("模型RH无效。")
-    required = [folder/"Training_Template_Library.json", folder/"Models"/"nn_model.keras"]
+    required = [folder/"Models"/"nn_model.keras"]
     required += [folder/"Models"/f for f in ("rf.joblib","gb.joblib","meta.joblib","x_scaler.joblib","y_scaler.joblib")]
     if not all(p.is_file() for p in required):
         raise ValueError("模型文件不完整。")
@@ -151,16 +156,16 @@ def resolve_layer_model(catalog, rh, ratio, scenario):
 
 
 class LidarPredictor:
-    """Explicit single averaged-pair -> complete PSD adapter; no predicted Rp."""
+    """One averaged-pair -> all paired predicted radius/density coordinates."""
     def __init__(self, model_dir):
         self.model_dir = str(model_dir)
         self.load_success = False
         self.error = None
-        self.models = self.metadata = self.library = None
+        self.models = self.metadata = None
         try:
             entry = inspect_model_folder(model_dir)
             self.model_dir = entry["path"]
-            self.models, self.metadata, self.library = load_reference_model(self.model_dir)
+            self.models, self.metadata = load_reference_model(self.model_dir)
             self.load_success = True
         except Exception as error:
             self.error = str(error)
@@ -169,11 +174,8 @@ class LidarPredictor:
         """Return (PSD DataFrame, diagnostics); never a legacy (Rp,nr) tuple."""
         if not self.load_success:
             raise ValueError(f"模型加载失败：{self.error}")
-        curve, diagnostics = predict_layer_psd(self.models, self.metadata, self.library,
+        curve, diagnostics = predict_layer_psd(self.models, self.metadata,
             mean_extinction, mean_backscatter, rh_model_percent, valid_pair_count)
-        diagnostics["candidate_grid_sensitivity"] = summarize_candidate_grids(
-            self.models, self.metadata, self.library, mean_extinction,
-            mean_backscatter, rh_model_percent, valid_pair_count, diagnostics)
         diagnostics["model_directory"] = self.model_dir
         return curve, diagnostics
 
@@ -192,7 +194,7 @@ def invert_selected_layer(context, event, overpass, bin_index, ratio, scenario, 
         "source_sha256": context["csv_sha256"], "field_mapping": context["columns"],
         "input_configuration": context["config"],
         "input_uncertainty_propagation": "Not implemented; sample SD is not propagated uncertainty.",
-        "radius_note": "Known train-template nodes, not measured radii or a unique inverse.",
+        "radius_note": "Radius and density jointly predicted as one set; fitted parameters are postprocessing.",
         "raw_prediction_modified_by_fit": False})
     return {"curve": curve, "diagnostics": diagnostics, "provenance": provenance,
             "quality_audit": audit}

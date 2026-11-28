@@ -1,18 +1,12 @@
-"""CALIPSO reference pipeline for the NEW known-radius PSD training contract.
+"""CALIPSO reference pipeline for joint complete-PSD prediction.
 
-No training or inversion happens on import. Requires an explicit --run flag,
-a verified observation CSV and an explicit registry of newly trained models.
-Old two-output Rp/nr models are not compatible.
-
-Within each overpass/0.1-km bin: paired QC -> arithmetic mean alpha/beta and
-RH from the SAME rows -> nearest RH model -> training-template radius grid
--> predict n(r) at each known node -> separate lognormal fit.
-
-The radius grid is a conditional modelling choice, not a measured radius or
-a unique solution. Save training template identity, matching distance, top
-candidates, grid support and candidate-grid sensitivity. Never choose nodes
-using desired rg/sigma/reff or literature reference ranges.
+Paired QC within each overpass/0.1-km bin -> arithmetic mean alpha/beta and
+RH from the SAME rows -> matching RH model -> one entire predicted (r,n) set
+-> separate lognormal fit. Radius is an output; no preset-node lookup.
+New training is required. No training/inversion happens on import.
+Use --run only with reviewed cases and an explicit new-model registry.
 """
+
 
 from pathlib import Path
 from datetime import datetime, timezone
@@ -24,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from Batch_Training_Manager import (
-    load_reference_model, predict_layer_psd, fit_lognormal_psd,
+    SCHEMA_VERSION, load_reference_model, predict_layer_psd,
 )
 
 
@@ -205,34 +199,14 @@ def choose_rh(mean_rh, levels, maximum_distance):
     return chosen
 
 
-def summarize_candidate_grids(models, metadata, library, alpha, beta, rh, count, primary):
-    """Diagnostics only; do not select a grid by its fitted size parameters."""
-    records = []
-    by_id = {template["group_id"]: template for template in library}
-    for candidate in primary["top_candidates"][:3]:
-        gid = candidate["group_id"]
-        record = {"template_id": gid, "distance": candidate["distance"]}
-        try:
-            radius = np.asarray(by_id[gid]["radius_um"], dtype=float)
-            _, diagnostics = predict_layer_psd(models, metadata, library,
-                alpha, beta, rh, count, radius_um=radius)
-            for key in ("fit_status", "rg_um", "sigma_g", "reff_raw_finite_range_um",
-                        "reff_fitted_full_lognormal_um", "reason"):
-                if key in diagnostics:
-                    record[key] = diagnostics[key]
-            record.update({"radius_min_um": float(radius.min()),
-                           "radius_max_um": float(radius.max()), "node_count": len(radius)})
-        except ValueError as error:
-            record.update({"fit_status": "failed", "reason": str(error)})
-        records.append(record)
-    return records
+
 
 
 def plot_layer(curve, diagnostics, lower, upper, output):
     import matplotlib.pyplot as plt
     r = curve["radius_um"].to_numpy()
     fig, ax = plt.subplots(figsize=(8, 5))
-    ax.scatter(r, curve["predicted_dN_dr_cm3_um"], s=20, label="Predicted n(r) at preset nodes")
+    ax.scatter(r, curve["predicted_dN_dr_cm3_um"], s=20, label="Jointly predicted (r, n) nodes")
     if diagnostics.get("fit_status") == "success":
         grid = np.geomspace(r.min(), r.max(), 200)
         N = diagnostics["N0_fitted_full_lognormal_cm3"]
@@ -240,7 +214,7 @@ def plot_layer(curve, diagnostics, lower, upper, output):
         values = N/(grid*np.sqrt(2*np.pi)*np.log(sigma))*np.exp(
             -0.5*(np.log(grid/rg)/np.log(sigma))**2)
         ax.plot(grid, values, color="crimson", label="Separate lognormal fit")
-    ax.set(xlabel=r"Preset particle radius r ($\mu$m)",
+    ax.set(xlabel=r"Predicted particle radius r ($\mu$m)",
            ylabel=r"dN/dr (cm$^{-3}$ $\mu$m$^{-1}$)",
            title=f"Layer [{lower:.1f}, {upper:.1f}) km")
     ax.ticklabel_format(axis="y", style="sci", scilimits=(0, 0))
@@ -314,22 +288,20 @@ def run_case(source, source_original, valid_mask, event, registry, config, outpu
                     folder = PROJECT_ROOT/folder
                 if key not in cache:
                     cache[key] = load_reference_model(folder)
-                models, metadata, library = cache[key]
-                if metadata["mixing_ratio"] != ratio or metadata["RH_percent"] != rh:
-                    raise ValueError("Registry disagrees with actual model RH/mixing ratio.")
+                models, metadata = cache[key]
+                if (metadata["mixing_ratio"] != ratio or metadata["RH_percent"] != rh
+                        or f"Scenario_{int(metadata['Scenario_ID'])}" != event["scenario_key"]):
+                    raise ValueError("Registry disagrees with actual model RH/mixing ratio/scenario.")
                 record["model_directory"] = str(folder)
-                curve, diagnostics = predict_layer_psd(models, metadata, library,
+                curve, diagnostics = predict_layer_psd(models, metadata,
                     alpha, beta, rh, int(len(group)))
-                candidate_diagnostics = summarize_candidate_grids(models, metadata, library,
-                    alpha, beta, rh, int(len(group)), diagnostics)
-                record.update({k: v for k, v in diagnostics.items() if k != "top_candidates"})
+                record.update(diagnostics)
                 record["status"] = "success" if diagnostics["fit_status"] == "success" else "PSD_predicted_fit_failed"
                 curve.to_csv(bin_folder/f"PSD_{ratio}.csv", index=False)
-                (bin_folder/f"Grid_Diagnostics_{ratio}.json").write_text(json.dumps({
-                    "primary": diagnostics, "candidate_grid_sensitivity": candidate_diagnostics,
-                    "selection_rule": "Nearest train-only log-optics template; radius nodes only.",
-                    "candidate_rule": "Top candidates kept for diagnosis, never chosen by fitted size."},
-                    indent=2, ensure_ascii=False), encoding="utf-8")
+                (bin_folder/f"PSD_Diagnostics_{ratio}.json").write_text(json.dumps({
+                    "prediction": diagnostics,
+                    "output_contract": "One optical pair predicts all paired radius/density nodes.",
+                    "fit_is_separate": True}, indent=2, ensure_ascii=False), encoding="utf-8")
                 plot_layer(curve, diagnostics, lo, lo+BIN_WIDTH_KM, bin_folder/f"PSD_{ratio}.png")
             except (ValueError, FileNotFoundError, KeyError) as error:
                 record.update({"status": "failed", "reason": str(error)})
@@ -365,7 +337,7 @@ def main():
     for event in config["events"]:
         all_rows.extend(run_case(source, original, valid, event, config["model_registry"], config, output))
     pd.DataFrame(all_rows).to_csv(output/"Layer_Summary.csv", index=False)
-    metadata = {"pipeline": "whole_psd_known_radius_v1", "source_csv": str(input_path.resolve()),
+    metadata = {"pipeline": SCHEMA_VERSION, "source_csv": str(input_path.resolve()),
         "source_sha256": hashlib.sha256(input_path.read_bytes()).hexdigest(),
         "source_count": len(source), "valid_QC_RH_pair_count": int(valid.sum()),
         "rejection_reason_counts_overlap": {c: int(reasons[c].sum()) for c in reasons},
@@ -373,7 +345,7 @@ def main():
         "binning": "0.1 km half-open bins; zero origin; bin-index rounding 1e-10",
         "pair_count_is_not_independent_profile_count": True,
         "averaging": "paired arithmetic mean by overpass and altitude bin",
-        "radius_source": "training-template nodes; conditional and non-unique",
+        "radius_source": "joint_model_output",
         "no_fixed_50percent_physics_blend": True,
         "input_uncertainty_propagation": "Not implemented; raw uncertainty fields preserved.",
         "scientific_validation": "Reference implementation; new training and independent validation required."}
